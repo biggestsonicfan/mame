@@ -890,12 +890,8 @@ SCRIPTS = scripts/genie.lua \
 	scripts/src/osd/modules.lua \
 	$(wildcard scripts/src/osd/$(OSD)*.lua) \
 	scripts/src/sound.lua \
-	scripts/src/tools.lua \
-	scripts/src/tests.lua \
-	scripts/src/benchmarks.lua \
 	scripts/src/video.lua \
 	scripts/src/bus.lua \
-	scripts/src/netlist.lua \
 	scripts/src/formats.lua \
 	scripts/toolchain.lua \
 	scripts/src/osd/modules.lua \
@@ -1572,16 +1568,6 @@ ifdef IGNORE_BAD_LOCALISATION
 else
 	$(SILENT)$(PYTHON) scripts/build/msgfmt.py --output-file $@ $<
 endif
-
-#-------------------------------------------------
-# Regression tests
-#-------------------------------------------------
-
-include regtests/regtests.mak
-
-.PHONY: tests
-
-tests: $(REGTESTS)
 
 #-------------------------------------------------
 # Source cleanup

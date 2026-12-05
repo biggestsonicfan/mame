@@ -1442,17 +1442,17 @@ end
 
 if _OPTIONS["with-tools"] then
 	group "tools"
-	dofile(path.join("src", "tools.lua"))
+	error("i960_minimal has no tools: build them from the full MAME")
 end
 
 if _OPTIONS["with-tests"] then
 	group "tests"
-	dofile(path.join("src", "tests.lua"))
+	error("i960_minimal has no tests: build them from the full MAME")
 end
 
 if _OPTIONS["with-benchmarks"] then
 	group "benchmarks"
-	dofile(path.join("src", "benchmarks.lua"))
+	error("i960_minimal has no benchmarks: build them from the full MAME")
 end
 
 function generate_has_header(hashname, hash)
