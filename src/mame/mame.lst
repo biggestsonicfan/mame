@@ -23131,6 +23131,9 @@ entrada
 ga586ip
 sy029c2
 
+@source:intel/i960ls.cpp
+i960ls
+
 @source:intel/imds2.cpp
 imds2
 

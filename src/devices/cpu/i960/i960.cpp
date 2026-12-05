@@ -4,6 +4,8 @@
 #include "i960.h"
 #include "i960dis.h"
 
+#include "debug/debugcpu.h"
+
 #include "corefloat.h"
 
 #include <algorithm>
@@ -27,6 +29,7 @@ i960_cpu_device::i960_cpu_device(const machine_config &mconfig, device_type type
 	, m_stalled(false), m_program_config("program", ENDIANNESS_LITTLE, 32, 32, 0)
 	, m_rcache_pos(0), m_SAT(0), m_PRCB(0), m_PC(0), m_AC(0), m_IP(0), m_PIP(0), m_ICR(0), m_immediate_irq(0)
 	, m_immediate_vector(0), m_immediate_pri(0), m_icount(0)
+	, m_ls(nullptr), m_ls_icount0(0), m_stall_count(0)
 {
 	std::fill(std::begin(m_r), std::end(m_r), 0);
 	std::fill(std::begin(m_rcache_frame_addr), std::end(m_rcache_frame_addr), 0);
@@ -58,40 +61,40 @@ device_memory_interface::space_config_vector i960_cpu_device::memory_space_confi
 uint32_t i960_cpu_device::i960_read_dword_unaligned(uint32_t address)
 {
 	if (!DWORD_ALIGNED(address))
-		return m_program.read_byte(address) | m_program.read_byte(address+1)<<8 | m_program.read_byte(address+2)<<16 | m_program.read_byte(address+3)<<24;
+		return bus_r8(address) | bus_r8(address+1)<<8 | bus_r8(address+2)<<16 | bus_r8(address+3)<<24;
 	else
-		return m_program.read_dword(address);
+		return bus_r32(address);
 }
 
 std::pair<uint32_t, uint16_t> i960_cpu_device::i960_read_dword_unaligned_flags(uint32_t address)
 {
 	if (!DWORD_ALIGNED(address)) {
-		auto v = m_program.read_byte_flags(address);
-		return std::pair<uint32_t, uint16_t>(v.first | m_program.read_byte(address+1)<<8 | m_program.read_byte(address+2)<<16 | m_program.read_byte(address+3)<<24, v.second);
+		auto v = bus_r8f(address);
+		return std::pair<uint32_t, uint16_t>(v.first | bus_r8(address+1)<<8 | bus_r8(address+2)<<16 | bus_r8(address+3)<<24, v.second);
 	} else
-		return m_program.read_dword_flags(address);
+		return bus_r32f(address);
 }
 
 uint16_t i960_cpu_device::i960_read_word_unaligned(uint32_t address)
 {
 	if (!WORD_ALIGNED(address))
-		return m_program.read_byte(address) | m_program.read_byte(address+1)<<8;
+		return bus_r8(address) | bus_r8(address+1)<<8;
 	else
-		return m_program.read_word(address);
+		return bus_r16(address);
 }
 
 void i960_cpu_device::i960_write_dword_unaligned(uint32_t address, uint32_t data)
 {
 	if (!DWORD_ALIGNED(address))
 	{
-		m_program.write_byte(address, data & 0xff);
-		m_program.write_byte(address+1, (data>>8)&0xff);
-		m_program.write_byte(address+2, (data>>16)&0xff);
-		m_program.write_byte(address+3, (data>>24)&0xff);
+		bus_w8(address, data & 0xff);
+		bus_w8(address+1, (data>>8)&0xff);
+		bus_w8(address+2, (data>>16)&0xff);
+		bus_w8(address+3, (data>>24)&0xff);
 	}
 	else
 	{
-		m_program.write_dword(address, data);
+		bus_w32(address, data);
 	}
 }
 
@@ -99,15 +102,15 @@ uint16_t i960_cpu_device::i960_write_dword_unaligned_flags(uint32_t address, uin
 {
 	if (!DWORD_ALIGNED(address))
 	{
-		uint16_t flags = m_program.write_byte_flags(address, data & 0xff);
-		m_program.write_byte(address+1, (data>>8)&0xff);
-		m_program.write_byte(address+2, (data>>16)&0xff);
-		m_program.write_byte(address+3, (data>>24)&0xff);
+		uint16_t flags = bus_w8f(address, data & 0xff);
+		bus_w8(address+1, (data>>8)&0xff);
+		bus_w8(address+2, (data>>16)&0xff);
+		bus_w8(address+3, (data>>24)&0xff);
 		return flags;
 	}
 	else
 	{
-		return m_program.write_dword_flags(address, data);
+		return bus_w32f(address, data);
 	}
 }
 
@@ -115,22 +118,22 @@ void i960_cpu_device::i960_write_word_unaligned(uint32_t address, uint16_t data)
 {
 	if (!WORD_ALIGNED(address))
 	{
-		m_program.write_byte(address, data & 0xff);
-		m_program.write_byte(address+1, (data>>8)&0xff);
+		bus_w8(address, data & 0xff);
+		bus_w8(address+1, (data>>8)&0xff);
 	}
 	else
 	{
-		m_program.write_word(address, data);
+		bus_w16(address, data);
 	}
 }
 
 void i960_cpu_device::send_iac(uint32_t adr)
 {
 	uint32_t iac[4];
-	iac[0] = m_program.read_dword(adr);
-	iac[1] = m_program.read_dword(adr+4);
-	iac[2] = m_program.read_dword(adr+8);
-	iac[3] = m_program.read_dword(adr+12);
+	iac[0] = bus_r32(adr);
+	iac[1] = bus_r32(adr+4);
+	iac[2] = bus_r32(adr+8);
+	iac[3] = bus_r32(adr+12);
 
 	switch(iac[0]>>24) {
 	case 0x40:  // generate irq
@@ -141,8 +144,8 @@ void i960_cpu_device::send_iac(uint32_t adr)
 		check_pending_irqs();
 		break;
 	case 0x80:  // store SAT & PRCB in memory
-		m_program.write_dword(iac[1], m_SAT);
-		m_program.write_dword(iac[1]+4, m_PRCB);
+		bus_w32(iac[1], m_SAT);
+		bus_w32(iac[1]+4, m_PRCB);
 		break;
 	case 0x89:  // invalidate internal instruction cache
 		logerror("I960: %x: IAC %08x %08x %08x %08x (invalidate internal instruction cache)\n", m_PIP, iac[0], iac[1], iac[2], iac[3]);
@@ -189,7 +192,7 @@ uint32_t i960_cpu_device::get_ea(uint32_t opcode)
 
 		case 0x5:   // address of this instruction + the offset dword + 8
 			// which in reality is "address of next instruction + the offset dword"
-			ret = m_cache.read_dword(m_IP);
+			ret = bus_fetch(m_IP);
 			m_IP += 4;
 			ret += m_IP;
 			return ret;
@@ -198,22 +201,22 @@ uint32_t i960_cpu_device::get_ea(uint32_t opcode)
 			return m_r[abase] + (m_r[index] << scale);
 
 		case 0xc:
-			ret = m_cache.read_dword(m_IP);
+			ret = bus_fetch(m_IP);
 			m_IP += 4;
 			return ret;
 
 		case 0xd:
-			ret = m_cache.read_dword(m_IP) + m_r[abase];
+			ret = bus_fetch(m_IP) + m_r[abase];
 			m_IP += 4;
 			return ret;
 
 		case 0xe:
-			ret = m_cache.read_dword(m_IP) + (m_r[index] << scale);
+			ret = bus_fetch(m_IP) + (m_r[index] << scale);
 			m_IP += 4;
 			return ret;
 
 		case 0xf:
-			ret = m_cache.read_dword(m_IP) + m_r[abase] + (m_r[index] << scale);
+			ret = bus_fetch(m_IP) + m_r[abase] + (m_r[index] << scale);
 			m_IP += 4;
 			return ret;
 
@@ -541,12 +544,12 @@ double i960_cpu_device::round_to_int(double val)
 // interrupt dispatch
 void i960_cpu_device::take_interrupt(int vector, int lvl)
 {
-	int int_tab =  m_program.read_dword(m_PRCB+20);    // interrupt table
-	int int_SP  =  m_program.read_dword(m_PRCB+24);    // interrupt stack
+	int int_tab =  bus_r32(m_PRCB+20);    // interrupt table
+	int int_SP  =  bus_r32(m_PRCB+24);    // interrupt stack
 	int SP;
 	uint32_t IRQV;
 
-	IRQV = m_program.read_dword(int_tab + 36 + (vector-8)*4);
+	IRQV = bus_r32(int_tab + 36 + (vector-8)*4);
 
 	// start the process
 	if(!(m_PC & 0x2000))    // if this is a nested interrupt, don't re-get int_SP
@@ -564,10 +567,10 @@ void i960_cpu_device::take_interrupt(int vector, int lvl)
 	do_call(IRQV, 7, SP);
 
 	// save the processor state
-	m_program.write_dword(m_r[I960_FP]-16, m_PC);
-	m_program.write_dword(m_r[I960_FP]-12, m_AC);
+	bus_w32(m_r[I960_FP]-16, m_PC);
+	bus_w32(m_r[I960_FP]-12, m_AC);
 	// store the vector
-	m_program.write_dword(m_r[I960_FP]-8, vector-8);
+	bus_w32(m_r[I960_FP]-8, vector-8);
 
 	m_PC &= ~0x001f0401;    // clear priority (bits 16-20), trace-fault pending (bit 10) and trace enable (bit 0)
 	m_PC |= (lvl<<16);      // set CPU level to current IRQ level
@@ -587,9 +590,9 @@ void i960_cpu_device::check_immediate_irqs()
 
 void i960_cpu_device::check_pending_irqs()
 {
-	int int_tab = m_program.read_dword(m_PRCB + 20);    // interrupt table
+	int int_tab = bus_r32(m_PRCB + 20);    // interrupt table
 	int cpu_pri = (m_PC >> 16) & 0x1f;
-	int pending_pri = m_program.read_dword(int_tab);    // read pending priorities
+	int pending_pri = bus_r32(int_tab);    // read pending priorities
 	int take = -1;
 	static const uint32_t lvlmask[4] = { 0x000000ff, 0x0000ff00, 0x00ff0000, 0xff000000 };
 
@@ -602,14 +605,14 @@ void i960_cpu_device::check_pending_irqs()
 			wordl = (lvl % 4) * 8;
 			wordh = (wordl + 8) - 1;
 
-			int vword = m_program.read_dword(int_tab + word);
+			int vword = bus_r32(int_tab + word);
 
 			// take the first vector we find for this level
 			for (int irq = wordh; irq >= wordl; irq--) {
 				if (vword & (1 << irq)) {
 					// clear pending bit
 					vword &= ~(1 << irq);
-					m_program.write_dword(int_tab + word, vword);
+					bus_w32(int_tab + word, vword);
 					take = irq;
 					break;
 				}
@@ -621,14 +624,14 @@ void i960_cpu_device::check_pending_irqs()
 
 				// try to recover...
 				pending_pri &= ~(1 << lvl);
-				m_program.write_dword(int_tab, pending_pri);
+				bus_w32(int_tab, pending_pri);
 				return;
 			}
 
 			// if no vectors are waiting for this level, clear the level bit
 			if (!(vword & lvlmask[lvl % 4])) {
 				pending_pri &= ~(1 << lvl);
-				m_program.write_dword(int_tab, pending_pri);
+				bus_w32(int_tab, pending_pri);
 			}
 
 			take += ((lvl / 4) * 32);
@@ -656,7 +659,7 @@ void i960_cpu_device::do_call(uint32_t adr, int type, uint32_t stack)
 		// flush the current register set to the current frame
 		FP = m_r[I960_FP] & ~0x3f;
 		for (i = 0; i < 16; i++) {
-			m_program.write_dword(FP + (i*4), m_r[i]);
+			bus_w32(FP + (i*4), m_r[i]);
 		}
 	}
 	else    // a cache entry is available, use it
@@ -695,7 +698,7 @@ void i960_cpu_device::do_ret_0()
 	{
 		int i;
 		for(i=0; i<0x10; i++)
-			m_r[i] = m_program.read_dword(m_r[I960_FP]+4*i);
+			m_r[i] = bus_r32(m_r[I960_FP]+4*i);
 
 		if (m_rcache_pos < 0)
 		{
@@ -721,8 +724,8 @@ void i960_cpu_device::do_ret()
 		break;
 
 	case 7:
-		x = m_program.read_dword(m_r[I960_FP]-16);
-		y = m_program.read_dword(m_r[I960_FP]-12);
+		x = bus_r32(m_r[I960_FP]-16);
+		y = bus_r32(m_r[I960_FP]-12);
 		do_ret_0();
 		m_AC = y;
 		// #### test supervisor
@@ -1467,9 +1470,9 @@ void i960_cpu_device::execute_op(uint32_t opcode)
 				t2 = get_2_ri(opcode);
 				// interrupt control register
 				if(t1 == 0xff000004)
-					m_ICR = m_program.read_dword(t2);
+					m_ICR = bus_r32(t2);
 				else
-					m_program.write_dword(t1,    m_program.read_dword(t2));
+					bus_w32(t1,    bus_r32(t2));
 				m_AC = (m_AC & ~7) | 2;
 				break;
 
@@ -1480,10 +1483,10 @@ void i960_cpu_device::execute_op(uint32_t opcode)
 				if(t1 == 0xff000010)
 					send_iac(t2);
 				else {
-					m_program.write_dword(t1,    m_program.read_dword(t2));
-					m_program.write_dword(t1+4,  m_program.read_dword(t2+4));
-					m_program.write_dword(t1+8,  m_program.read_dword(t2+8));
-					m_program.write_dword(t1+12, m_program.read_dword(t2+12));
+					bus_w32(t1,    bus_r32(t2));
+					bus_w32(t1+4,  bus_r32(t2+4));
+					bus_w32(t1+8,  bus_r32(t2+8));
+					bus_w32(t1+12, bus_r32(t2+12));
 				}
 				m_AC = (m_AC & ~7) | 2;
 				break;
@@ -1623,8 +1626,8 @@ void i960_cpu_device::execute_op(uint32_t opcode)
 			switch((opcode >> 7) & 0xf) {
 			case 0x0: // calls
 				t1 = get_1_ri(opcode);
-				t2 = m_program.read_dword(m_SAT + 152);    // get pointer to system procedure table
-				t2 = m_program.read_dword(t2 + 48 + (t1 * 4));
+				t2 = bus_r32(m_SAT + 152);    // get pointer to system procedure table
+				t2 = bus_r32(t2 + 48 + (t1 * 4));
 				if ((t2 & 3) != 0)
 				{
 					fatalerror("I960: system calls that jump into supervisor mode aren't yet supported\n");
@@ -1643,7 +1646,7 @@ void i960_cpu_device::execute_op(uint32_t opcode)
 
 					for (i = 0; i < 0x10; i++)
 					{
-						m_program.write_dword(m_rcache_frame_addr[t1] + (i * sizeof(uint32_t)), m_rcache[t1][i]);
+						bus_w32(m_rcache_frame_addr[t1] + (i * sizeof(uint32_t)), m_rcache[t1][i]);
 					}
 				}
 				m_rcache_pos = 0;
@@ -2109,7 +2112,7 @@ void i960_cpu_device::execute_op(uint32_t opcode)
 
 		case 0x80: { // ldob
 			m_icount -= 4;
-			u8 v = m_program.read_byte(get_ea(opcode));
+			u8 v = bus_r8(get_ea(opcode));
 			if(!m_stalled)
 				m_r[(opcode>>19)&0x1f] = v;
 			break;
@@ -2117,7 +2120,7 @@ void i960_cpu_device::execute_op(uint32_t opcode)
 
 		case 0x82: // stob
 			m_icount -= 2;
-			m_program.write_byte(get_ea(opcode), m_r[(opcode>>19)&0x1f]);
+			bus_w8(get_ea(opcode), m_r[(opcode>>19)&0x1f]);
 			break;
 
 		case 0x84: // bx
@@ -2281,7 +2284,7 @@ void i960_cpu_device::execute_op(uint32_t opcode)
 
 		case 0xc0: { // ldib
 			m_icount -= 4;
-			s8 v = m_program.read_byte(get_ea(opcode));
+			s8 v = bus_r8(get_ea(opcode));
 			if(!m_stalled)
 				m_r[(opcode>>19)&0x1f] = v;
 			break;
@@ -2289,7 +2292,7 @@ void i960_cpu_device::execute_op(uint32_t opcode)
 
 		case 0xc2: // stib
 			m_icount -= 2;
-			m_program.write_byte(get_ea(opcode), m_r[(opcode>>19)&0x1f]);
+			bus_w8(get_ea(opcode), m_r[(opcode>>19)&0x1f]);
 			break;
 
 		case 0xc8: { // ldis
@@ -2311,38 +2314,77 @@ void i960_cpu_device::execute_op(uint32_t opcode)
 
 }
 
+void i960_cpu_device::execute_one()
+{
+	m_PIP = m_IP;
+	debugger_instruction_hook(m_IP);
+
+	uint32_t opcode = bus_fetch(m_IP);
+	m_IP += 4;
+
+	m_stalled = false;
+
+	if(m_stall_state.burst_mode == true)
+		execute_burst_stall_op(opcode);
+	else
+		execute_op(opcode);
+}
+
 void i960_cpu_device::execute_run()
 {
-	uint32_t opcode;
+	if (!m_ls)
+	{
+		// delay checking irqs if we are in burst stall mode
+		if(m_stall_state.burst_mode == false)
+			check_immediate_irqs();
 
-	// delay checking irqs if we are in burst stall mode
+		while(m_icount > 0)
+			execute_one();
+		return;
+	}
+
+	if (m_ls->following())
+	{
+		follow_run();
+		return;
+	}
+
+	// leading: each piece of work is a record for the follower
 	if(m_stall_state.burst_mode == false)
+	{
+		ls_begin(i960_lockstep::REC_IRQCHK, 0);
 		check_immediate_irqs();
+		ls_end();
+	}
 
-	while(m_icount > 0) {
-		m_PIP = m_IP;
-		debugger_instruction_hook(m_IP);
-
-		opcode = m_cache.read_dword(m_IP);
-		m_IP += 4;
-
-		m_stalled = false;
-
-		if(m_stall_state.burst_mode == true)
-			execute_burst_stall_op(opcode);
-		else
-			execute_op(opcode);
+	while(m_icount > 0)
+	{
+		ls_begin(i960_lockstep::REC_STEP, m_IP);
+		execute_one();
+		ls_end();
 	}
 }
 
 void i960_cpu_device::execute_set_input(int irqline, int state)
 {
-	if (m_irq_line_state[irqline] == state)
+	if (m_irq_line_state[irqline] == state || lockstep_follower())
 		return;
 
+	if (m_ls)
+	{
+		ls_begin(i960_lockstep::REC_SETIN, (irqline << 8) | (state & 0xff));
+		set_input_core(irqline, state);
+		ls_end();
+	}
+	else
+		set_input_core(irqline, state);
+}
+
+void i960_cpu_device::set_input_core(int irqline, int state)
+{
 	m_irq_line_state[irqline] = state;
 
-	int int_tab =  m_program.read_dword(m_PRCB+20);    // interrupt table
+	int int_tab =  bus_r32(m_PRCB+20);    // interrupt table
 	int cpu_pri = (m_PC>>16)&0x1f;
 	int vector =0;
 	int priority;
@@ -2391,16 +2433,16 @@ void i960_cpu_device::execute_set_input(int irqline, int state)
 		else
 		{
 			// store the interrupt in the "pending" table
-			pend = m_program.read_dword(int_tab);
+			pend = bus_r32(int_tab);
 			pend |= (1 << priority);
-			m_program.write_dword(int_tab, pend);
+			bus_w32(int_tab, pend);
 
 			// now bitfield-ize the vector
 			word = ((vector / 32) * 4) + 4;
 			wordofs = vector % 32;
-			pend = m_program.read_dword(int_tab + word);
+			pend = bus_r32(int_tab + word);
 			pend |= (1 << wordofs);
-			m_program.write_dword(int_tab + word, pend);
+			bus_w32(int_tab + word, pend);
 		}
 
 		// and ack it to the core now that it's queued
@@ -2489,6 +2531,15 @@ void i960_cpu_device::device_start()
 	m_PIP = 0;
 
 	set_icountptr(m_icount);
+
+	m_ls_owner = i960_lockstep::from_env(*this, [this] (i960_ls_state &st) { ls_capture(st); });
+	m_ls = m_ls_owner.get();
+}
+
+void i960_cpu_device::device_stop()
+{
+	m_ls = nullptr;
+	m_ls_owner.reset();
 }
 
 void i960_cpu_device::state_string_export(const device_state_entry &entry, std::string &str) const
@@ -2508,9 +2559,21 @@ void i960_cpu_device::state_string_export(const device_state_entry &entry, std::
 
 void i960_cpu_device::device_reset()
 {
-	m_SAT        = m_program.read_dword(0);
-	m_PRCB       = m_program.read_dword(4);
-	m_IP         = m_program.read_dword(12);
+	if (!m_ls)
+		reset_core();
+	else if (!m_ls->following())    // a follower resets when its leader does
+	{
+		ls_begin(i960_lockstep::REC_RESET, 0);
+		reset_core();
+		ls_end();
+	}
+}
+
+void i960_cpu_device::reset_core()
+{
+	m_SAT        = bus_r32(0);
+	m_PRCB       = bus_r32(4);
+	m_IP         = bus_r32(12);
 	m_PC         = 0x001f2002;
 	m_AC         = 0;
 	m_TC         = 0;
@@ -2520,7 +2583,7 @@ void i960_cpu_device::device_reset()
 	memset(m_r, 0, sizeof(m_r));
 	memset(m_rcache, 0, sizeof(m_rcache));
 
-	m_r[I960_FP] = m_program.read_dword(m_PRCB+24);
+	m_r[I960_FP] = bus_r32(m_PRCB+24);
 	m_r[I960_SP] = m_r[I960_FP] + 64;
 	m_rcache_pos = 0;
 
@@ -2530,4 +2593,177 @@ void i960_cpu_device::device_reset()
 std::unique_ptr<util::disasm_interface> i960_cpu_device::create_disassembler()
 {
 	return std::make_unique<i960_disassembler>();
+}
+
+
+//**************************************************************************
+//  LOCKSTEP (i960ls.h)
+//**************************************************************************
+
+uint32_t i960_cpu_device::ls_access(uint32_t kind, offs_t a, uint32_t d, uint16_t *flags)
+{
+	uint16_t f = 0;
+	if (m_ls->following())
+	{
+		if (m_ls->replay(kind, a, d, f))
+			i960_stall();
+	}
+	else
+	{
+		uint32_t const stalls = m_stall_count;
+		int const icount = m_icount;
+		d = ls_bus(kind, a, d, f);
+		// cycles a device takes from the timeslice (abort_timeslice, adjust_icount)
+		// aren't the instruction's: leave them out of the record's count
+		m_ls_icount0 -= icount - m_icount;
+		m_ls->record_access(kind, a, d, f, m_stall_count != stalls);
+	}
+	if (flags)
+		*flags = f;
+	return d;
+}
+
+// the real access behind a bus_*() helper, for the leader
+uint32_t i960_cpu_device::ls_bus(uint32_t kind, offs_t a, uint32_t d, uint16_t &f)
+{
+	switch (kind)
+	{
+	case i960_lockstep::R8:     return m_program.read_byte(a);
+	case i960_lockstep::R16:    return m_program.read_word(a);
+	case i960_lockstep::R32:    return m_program.read_dword(a);
+	case i960_lockstep::FETCH:  return m_cache.read_dword(a);
+	case i960_lockstep::R8F:    std::tie(d, f) = m_program.read_byte_flags(a); return d;
+	case i960_lockstep::R32F:   std::tie(d, f) = m_program.read_dword_flags(a); return d;
+	case i960_lockstep::W8:     m_program.write_byte(a, d); return d;
+	case i960_lockstep::W16:    m_program.write_word(a, d); return d;
+	case i960_lockstep::W32:    m_program.write_dword(a, d); return d;
+	case i960_lockstep::W8F:    f = m_program.write_byte_flags(a, d); return d;
+	case i960_lockstep::W32F:   f = m_program.write_dword_flags(a, d); return d;
+	}
+	return d;
+}
+
+void i960_cpu_device::ls_end()
+{
+	if (!m_ls->recording())
+		return;
+	i960_ls_state st;
+	ls_capture(st);
+	m_ls->end(m_ls_icount0 - m_icount, st);
+}
+
+void i960_cpu_device::ls_capture(i960_ls_state &st) const
+{
+	std::copy(std::begin(m_r), std::end(m_r), st.r);
+	st.ip = m_IP;
+	st.pip = m_PIP;
+	st.pc = m_PC;
+	st.ac = m_AC;
+	st.tc = m_TC;
+	st.sat = m_SAT;
+	st.prcb = m_PRCB;
+	st.icr = m_ICR;
+	memcpy(st.fp, m_fp, sizeof(st.fp));
+	st.rcache_pos = m_rcache_pos;
+	st.stalled = m_stalled;
+	st.burst_mode = m_stall_state.burst_mode;
+	st.imm_irq = m_immediate_irq;
+	st.imm_vector = m_immediate_vector;
+	st.imm_pri = m_immediate_pri;
+	for (int i = 0; i < 4; i++)
+	{
+		std::copy(std::begin(m_rcache[i]), std::end(m_rcache[i]), st.rcache[i]);
+		st.rcache_frame_addr[i] = m_rcache_frame_addr[i];
+		st.irq_line_state[i] = m_irq_line_state[i];
+	}
+	st.st_t1 = m_stall_state.t1;
+	st.st_t2 = m_stall_state.t2;
+	st.st_index = m_stall_state.index;
+	st.st_size = m_stall_state.size;
+	st.st_iswrite = m_stall_state.iswriteop;
+}
+
+void i960_cpu_device::ls_restore(const i960_ls_state &st)
+{
+	std::copy(std::begin(st.r), std::end(st.r), m_r);
+	m_IP = st.ip;
+	m_PIP = st.pip;
+	m_PC = st.pc;
+	m_AC = st.ac;
+	m_TC = st.tc;
+	m_SAT = st.sat;
+	m_PRCB = st.prcb;
+	m_ICR = st.icr;
+	memcpy(m_fp, st.fp, sizeof(m_fp));
+	m_rcache_pos = st.rcache_pos;
+	m_stalled = st.stalled;
+	m_stall_state.burst_mode = st.burst_mode;
+	m_immediate_irq = st.imm_irq;
+	m_immediate_vector = st.imm_vector;
+	m_immediate_pri = st.imm_pri;
+	for (int i = 0; i < 4; i++)
+	{
+		std::copy(std::begin(st.rcache[i]), std::end(st.rcache[i]), m_rcache[i]);
+		m_rcache_frame_addr[i] = st.rcache_frame_addr[i];
+		m_irq_line_state[i] = st.irq_line_state[i];
+	}
+	m_stall_state.t1 = st.st_t1;
+	m_stall_state.t2 = st.st_t2;
+	m_stall_state.index = st.st_index;
+	m_stall_state.size = st.st_size;
+	m_stall_state.iswriteop = st.st_iswrite;
+}
+
+// following: no bus, no time of our own; do what the leader's records say
+void i960_cpu_device::follow_run()
+{
+	while (m_icount > 0)
+	{
+		const i960_lockstep::record *rec = m_ls->next();
+		if (!rec)
+		{
+			if (m_ls->ended())
+				follow_stop(false);
+			else
+				debugger_instruction_hook(m_IP);    // waiting, or stopped on a difference
+			m_icount = 0;
+			return;
+		}
+
+		int const icount0 = m_icount;
+		follow_record(*rec);
+		i960_ls_state st;
+		ls_capture(st);
+		if (!m_ls->verify(icount0 - m_icount, st))
+		{
+			follow_stop(true);
+			m_icount = 0;
+			return;
+		}
+	}
+}
+
+void i960_cpu_device::follow_record(const i960_lockstep::record &rec)
+{
+	switch (rec.kind)
+	{
+	case i960_lockstep::REC_SYNC:   ls_restore(m_ls->expected()); break;
+	case i960_lockstep::REC_RESET:  reset_core(); break;
+	case i960_lockstep::REC_SETIN:  set_input_core(rec.arg >> 8, int8_t(rec.arg & 0xff)); break;
+	case i960_lockstep::REC_IRQCHK: check_immediate_irqs(); break;
+	case i960_lockstep::REC_STEP:   execute_one(); break;
+	}
+}
+
+void i960_cpu_device::follow_stop(bool diverged)
+{
+	m_ls->finish(diverged);
+	if (diverged && (machine().debug_flags & DEBUG_FLAG_ENABLED))
+	{
+		// stay here, in the debugger, with the follower's registers as they came out
+		debug()->halt_on_next_instruction("i960 lockstep: the leader's i960 did something else\n");
+		debugger_instruction_hook(m_IP);
+		return;
+	}
+	machine().schedule_exit();
 }

@@ -1452,6 +1452,8 @@ if CPUS["I960"] then
 	files {
 		MAME_DIR .. "src/devices/cpu/i960/i960.cpp",
 		MAME_DIR .. "src/devices/cpu/i960/i960.h",
+		MAME_DIR .. "src/devices/cpu/i960/i960ls.cpp",
+		MAME_DIR .. "src/devices/cpu/i960/i960ls.h",
 	}
 end
 

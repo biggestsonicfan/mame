@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include "i960ls.h"
+
 
 enum
 {
@@ -72,7 +74,11 @@ public:
 	{
 		m_stalled = true;
 		m_IP = m_PIP;
+		m_stall_count++;
 	}
+
+	// following another MAME's i960 (MAME_I960_LOCKSTEP=follower:..., see i960ls.h)
+	bool lockstep_follower() const { return m_ls && m_ls->following(); }
 
 protected:
 	i960_cpu_device(const machine_config &mconfig, device_type type, const char *tag, device_t *owner, uint32_t clock);
@@ -82,6 +88,7 @@ protected:
 	// device-level overrides
 	virtual void device_start() override ATTR_COLD;
 	virtual void device_reset() override ATTR_COLD;
+	virtual void device_stop() override ATTR_COLD;
 
 	// device_execute_interface overrides
 	virtual uint32_t execute_min_cycles() const noexcept override { return 1; } /* ???? TODO: Exact timing unknown */
@@ -140,6 +147,62 @@ private:
 
 	int m_icount;
 
+	// lockstep (i960ls.h): every bus access goes through ls_access when it is on
+	std::unique_ptr<i960_lockstep> m_ls_owner;
+	i960_lockstep *m_ls;
+	int m_ls_icount0;
+	uint32_t m_stall_count;
+
+	uint32_t ls_access(uint32_t kind, offs_t a, uint32_t d, uint16_t *flags);
+	uint32_t ls_bus(uint32_t kind, offs_t a, uint32_t d, uint16_t &f);
+	void ls_begin(uint32_t kind, uint32_t arg) { m_ls_icount0 = m_icount; m_ls->begin(kind, arg); }
+	void ls_end();
+	void ls_capture(i960_ls_state &st) const;
+	void ls_restore(const i960_ls_state &st);
+	void follow_run();
+	void follow_record(const i960_lockstep::record &rec);
+	void follow_stop(bool diverged);
+
+	uint32_t bus_r8(offs_t a) { return m_ls ? ls_access(i960_lockstep::R8, a, 0, nullptr) : m_program.read_byte(a); }
+	uint32_t bus_r16(offs_t a) { return m_ls ? ls_access(i960_lockstep::R16, a, 0, nullptr) : m_program.read_word(a); }
+	uint32_t bus_r32(offs_t a) { return m_ls ? ls_access(i960_lockstep::R32, a, 0, nullptr) : m_program.read_dword(a); }
+	uint32_t bus_fetch(offs_t a) { return m_ls ? ls_access(i960_lockstep::FETCH, a, 0, nullptr) : m_cache.read_dword(a); }
+	std::pair<uint32_t, uint16_t> bus_r8f(offs_t a)
+	{
+		if (!m_ls)
+			return m_program.read_byte_flags(a);
+		uint16_t f;
+		uint32_t d = ls_access(i960_lockstep::R8F, a, 0, &f);
+		return std::make_pair(d, f);
+	}
+	std::pair<uint32_t, uint16_t> bus_r32f(offs_t a)
+	{
+		if (!m_ls)
+			return m_program.read_dword_flags(a);
+		uint16_t f;
+		uint32_t d = ls_access(i960_lockstep::R32F, a, 0, &f);
+		return std::make_pair(d, f);
+	}
+	void bus_w8(offs_t a, uint8_t d) { if (m_ls) ls_access(i960_lockstep::W8, a, d, nullptr); else m_program.write_byte(a, d); }
+	void bus_w16(offs_t a, uint16_t d) { if (m_ls) ls_access(i960_lockstep::W16, a, d, nullptr); else m_program.write_word(a, d); }
+	void bus_w32(offs_t a, uint32_t d) { if (m_ls) ls_access(i960_lockstep::W32, a, d, nullptr); else m_program.write_dword(a, d); }
+	uint16_t bus_w8f(offs_t a, uint8_t d)
+	{
+		if (!m_ls)
+			return m_program.write_byte_flags(a, d);
+		uint16_t f;
+		ls_access(i960_lockstep::W8F, a, d, &f);
+		return f;
+	}
+	uint16_t bus_w32f(offs_t a, uint32_t d)
+	{
+		if (!m_ls)
+			return m_program.write_dword_flags(a, d);
+		uint16_t f;
+		ls_access(i960_lockstep::W32F, a, d, &f);
+		return f;
+	}
+
 	uint32_t i960_read_dword_unaligned(uint32_t address);
 	std::pair<uint32_t, uint16_t> i960_read_dword_unaligned_flags(uint32_t address);
 	uint16_t i960_read_word_unaligned(uint32_t address);
@@ -175,6 +238,9 @@ private:
 	void test(uint32_t opcode, int mask);
 	double round_to_int(double val);
 	void execute_op(uint32_t opcode);
+	void execute_one();
+	void reset_core();
+	void set_input_core(int irqline, int state);
 	void execute_burst_stall_op(uint32_t opcode);
 	void take_interrupt(int vector, int lvl);
 	void check_immediate_irqs();
